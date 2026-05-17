@@ -4,7 +4,7 @@ eval_env:
   make_env: True
 
   env_id: "PickSubtaskTrain-v0"
-  num_envs: 252
+  num_envs: 63
   max_episode_steps: 200
  
   continuous_task: True
@@ -34,7 +34,7 @@ algo:
   name: bc
 
   lr: 3e-4
-  batch_size: 512
+  batch_size: 64
 
   epochs: 100
   eval_freq: 1

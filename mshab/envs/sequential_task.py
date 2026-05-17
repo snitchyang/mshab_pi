@@ -107,6 +107,7 @@ class SequentialTaskEnv(SceneManipulationEnv):
     def _default_sim_config(self):
         return SimConfig(
             spacing=50,
+            control_freq = 20,
             gpu_memory_config=GPUMemoryConfig(
                 temp_buffer_capacity=2**24,
                 max_rigid_contact_count=2**23,

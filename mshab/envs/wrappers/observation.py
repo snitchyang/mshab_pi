@@ -12,13 +12,14 @@ from mani_skill.utils.common import flatten_state_dict
 
 
 class FetchDepthObservationWrapper(gym.ObservationWrapper):
-    def __init__(self, env, cat_state=True, cat_pixels=False) -> None:
+    def __init__(self, env, cat_state=True, cat_pixels=False, use_rgb=True) -> None:
         super().__init__(env)
 
         self.cat_pixels = cat_pixels
         self.cat_state = cat_state
         self._stack_fn = torch.stack
         self._cat_fn = torch.cat
+        self.use_rgb = use_rgb
 
         self._base_env: BaseEnv = env.unwrapped
         init_raw_obs = common.to_tensor(self._base_env._init_raw_obs)
@@ -28,11 +29,16 @@ class FetchDepthObservationWrapper(gym.ObservationWrapper):
     def observation(self, observation):
         agent_obs = observation["agent"]
         extra_obs = observation["extra"]
-        fetch_head_depth = observation["sensor_data"]["fetch_head"]["depth"].permute(
-            0, 3, 1, 2
-        )
-        fetch_hand_depth = observation["sensor_data"]["fetch_hand"]["depth"].permute(
-            0, 3, 1, 2
+        sd = observation["sensor_data"]
+        fetch_head_depth = sd["fetch_head"]["depth"].permute(0, 3, 1, 2)
+        fetch_hand_depth = sd["fetch_hand"]["depth"].permute(0, 3, 1, 2)
+        rgb_pixels = (
+            {
+                "fetch_head_rgb": sd["fetch_head"]["rgb"].permute(0, 3, 1, 2),
+                "fetch_hand_rgb": sd["fetch_hand"]["rgb"].permute(0, 3, 1, 2),
+            }
+            if self.use_rgb
+            else {}
         )
 
         depth_pixels = (
@@ -55,12 +61,14 @@ class FetchDepthObservationWrapper(gym.ObservationWrapper):
                     axis=1,
                 ),
                 **depth_pixels,
+                **rgb_pixels,
             )
             if self.cat_state
             else dict(
                 agent=agent_obs,
                 extra=extra_obs,
                 **depth_pixels,
+                **rgb_pixels,
             )
         )
 

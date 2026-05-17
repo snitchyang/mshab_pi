@@ -16,6 +16,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 import torch.nn.functional as F
+from tqdm import tqdm
 
 # ManiSkill specific imports
 import mani_skill.envs
@@ -355,7 +356,7 @@ def train(cfg: TrainConfig):
         bc_dataset,
         batch_size=cfg.algo.batch_size,
         shuffle=True,
-        num_workers=2,
+        num_workers=16,  # Reduce if OOM (DataLoader workers killed by signal: Killed)
     )
 
     epoch = 0
@@ -396,7 +397,15 @@ def train(cfg: TrainConfig):
 
         # let agent update
         tot_loss, n_samples = 0, 0
-        for obs, act in iter(bc_dataloader):
+        step = 0
+        step_loss_sum = 0.0
+        pbar = tqdm(
+            iter(bc_dataloader),
+            total=len(bc_dataloader),
+            desc=f"Epoch {epoch + 1}/{cfg.algo.epochs}",
+            leave=False,
+        )
+        for obs, act in pbar:
             obs, act = to_tensor(obs, device=device, dtype="float"), to_tensor(
                 act, device=device, dtype="float"
             )
@@ -417,6 +426,12 @@ def train(cfg: TrainConfig):
             optimizer.step()
 
             tot_loss += loss.item()
+            step_loss_sum += loss.item()
+            step += 1
+            if step % 10 == 0:
+                avg_loss = step_loss_sum / 10
+                pbar.set_postfix(loss=f"{avg_loss:.4e}")
+                step_loss_sum = 0.0
         loss_logs = dict(loss=tot_loss / n_samples)
         timer.end(key="train")
 
@@ -431,10 +446,15 @@ def train(cfg: TrainConfig):
         # Evaluation
         if cfg.algo.eval_freq:
             if check_freq(cfg.algo.eval_freq):
+                print(f"[eval] epoch {epoch + logger_start_log_step}")
                 agent.eval()
                 eval_obs, _ = eval_envs.reset()  # don't seed here
 
-                for _ in range(eval_envs.max_episode_steps):
+                for _ in tqdm(
+                    range(eval_envs.max_episode_steps),
+                    desc="eval",
+                    leave=False,
+                ):
                     with torch.no_grad():
                         action = agent(eval_obs)
                     eval_obs, _, _, _, _ = eval_envs.step(action)

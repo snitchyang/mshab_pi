@@ -154,6 +154,7 @@ class RecordEpisode(gym.Wrapper):
         max_trajectories: Optional[int] = None,
         video_fps: int = 20,
         avoid_overwriting_video: bool = False,
+        video_source: str = "all",
         source_type: Optional[str] = None,
         source_desc: Optional[str] = None,
     ) -> None:
@@ -211,7 +212,13 @@ class RecordEpisode(gym.Wrapper):
                 self._json_data["source_desc"] = source_desc
         self._save_video = save_video
         self.info_on_video = info_on_video
+        if video_source not in ["all", "fetch_head_rgb"]:
+            raise ValueError(
+                f"Unsupported video_source={video_source}, expected one of ['all', 'fetch_head_rgb']"
+            )
+        self.video_source = video_source
         self.render_images = []
+        self._last_obs = None
         self.video_nrows = int(np.sqrt(self.unwrapped.num_envs))
         self._avoid_overwriting_video = avoid_overwriting_video
 
@@ -257,8 +264,41 @@ class RecordEpisode(gym.Wrapper):
         else:
             return self._save_video
 
-    def capture_image(self, info=dict()):
-        images = common.to_numpy(self.env.render())
+    def _extract_fetch_head_rgb_images(self, obs):
+        if obs is None or not isinstance(obs, dict):
+            return None
+        image_tensor = None
+        if "fetch_head_rgb" in obs:
+            image_tensor = obs["fetch_head_rgb"]
+        elif (
+            "pixels" in obs
+            and isinstance(obs["pixels"], dict)
+            and "fetch_head_rgb" in obs["pixels"]
+        ):
+            image_tensor = obs["pixels"]["fetch_head_rgb"]
+        if image_tensor is None:
+            return None
+
+        images = common.to_numpy(image_tensor)
+        # Expected shapes:
+        # - (N, C, H, W): non-stacked pixels
+        # - (N, S, C, H, W): stacked pixels (we use the newest frame)
+        if images.ndim == 5:
+            images = images[:, -1]
+        if images.ndim == 4:
+            images = np.transpose(images, (0, 2, 3, 1))
+        elif images.ndim == 3:
+            images = np.transpose(images, (1, 2, 0))[None, ...]
+        else:
+            return None
+        return images
+
+    def capture_image(self, info=dict(), obs=None):
+        images = None
+        if self.video_source == "fetch_head_rgb":
+            images = self._extract_fetch_head_rgb_images(obs)
+        if images is None:
+            images = common.to_numpy(self.env.render())
 
         if self.info_on_video:
             # add infos to images
@@ -304,8 +344,7 @@ class RecordEpisode(gym.Wrapper):
                 images = tile_images(images, nrows=self.video_nrows)
             return images
 
-        img = self.env.render()
-        img = common.to_numpy(img)
+        img = images
         if len(img.shape) > 3:
             if len(img) == 1:
                 img = img[0]
@@ -334,6 +373,7 @@ class RecordEpisode(gym.Wrapper):
                     )
 
         obs, info = super().reset(*args, seed=seed, options=options, **kwargs)
+        self._last_obs = obs
         self._first_step_info = info
         if info["reconfigure"]:
             # if we reconfigure, there is the possibility that state dictionary looks different now
@@ -416,9 +456,12 @@ class RecordEpisode(gym.Wrapper):
         if self.save_video and self._video_steps == 0:
             # save the first frame of the video here (s_0) instead of inside reset as user
             # may call env.reset(...) multiple times but we want to ignore empty trajectories
-            self.render_images.append(self.capture_image(self._first_step_info))
+            self.render_images.append(
+                self.capture_image(self._first_step_info, obs=self._last_obs)
+            )
             self._first_step_info = None
         obs, rew, terminated, truncated, info = super().step(action)
+        self._last_obs = obs
 
         if self.save_trajectory:
             state_dict = self.base_env.get_state_dict()
@@ -483,7 +526,8 @@ class RecordEpisode(gym.Wrapper):
                     reward=common.to_numpy(rew),
                     qpos=common.to_numpy(self.base_env.agent.robot.qpos),
                     qvel=common.to_numpy(self.base_env.agent.robot.qvel),
-                )
+                ),
+                obs=obs,
             )
             self.render_images.append(image)
             if (

@@ -1,11 +1,20 @@
 #!/usr/bin/bash
 
+#SBATCH --job-name=train_bc
+#SBATCH --output=logs/train_bc_%j.out
+#SBATCH --error=logs/train_bc_%j.err
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=12
+#SBATCH --gres=gpu:1
+#SBATCH --partition=acd_u
+
 SEED=0
 
-TRAJS_PER_OBJ=1000
+TRAJS_PER_OBJ=500
 epochs=10
 
-TASK=tidy_house
+TASK=set_table
 SUBTASK=pick
 SPLIT=train
 OBJ=all
@@ -18,10 +27,11 @@ EXP_NAME="$ENV_ID/$GROUP/bc-$SUBTASK-$OBJ-local-trajs_per_obj=$TRAJS_PER_OBJ"
 # shellcheck disable=SC2001
 PROJECT_NAME="MS-HAB-RCAD-bc"
 
+
 WANDB=False
 TENSORBOARD=True
 if [[ -z "${MS_ASSET_DIR}" ]]; then
-    MS_ASSET_DIR="$HOME/.maniskill"
+    MS_ASSET_DIR="/data/user/wzhang834/users/vick/datasets/mshab/replica"
 fi
 
 RESUME_LOGDIR="$WORKSPACE/$EXP_NAME"
@@ -30,9 +40,9 @@ RESUME_CONFIG="$RESUME_LOGDIR/config.yml"
 MAX_CACHE_SIZE=300000   # safe num for about 64 GiB system memory
 
 if [[ $SUBTASK == "open" || $SUBTASK == "close" ]]; then
-    data_dir_fp="$MS_ASSET_DIR/data/scene_datasets/replica_cad_dataset/rearrange-dataset/$TASK/$SUBTASK/$OBJ.h5"
+    data_dir_fp="$MS_ASSET_DIR/scene_datasets/replica_cad_dataset/rearrange-dataset/$TASK/$SUBTASK/$OBJ.h5"
 else
-    data_dir_fp="$MS_ASSET_DIR/data/scene_datasets/replica_cad_dataset/rearrange-dataset/$TASK/$SUBTASK"
+    data_dir_fp="$MS_ASSET_DIR/scene_datasets/replica_cad_dataset/rearrange-dataset/$TASK/$SUBTASK"
 fi
 
 # NOTE: the below args are defaults, however the released checkpoints may use different hyperparameters. To train using the same args, check the config.yml files from the released checkpoints.
@@ -41,8 +51,8 @@ args=(
     "logger.exp_name=$EXP_NAME"
     "seed=$SEED"
     "eval_env.env_id=$ENV_ID"
-    "eval_env.task_plan_fp=$MS_ASSET_DIR/data/scene_datasets/replica_cad_dataset/rearrange/task_plans/$TASK/$SUBTASK/$SPLIT/$OBJ.json"
-    "eval_env.spawn_data_fp=$MS_ASSET_DIR/data/scene_datasets/replica_cad_dataset/rearrange/spawn_data/$TASK/$SUBTASK/$SPLIT/spawn_data.pt"
+    "eval_env.task_plan_fp=$MS_ASSET_DIR/scene_datasets/replica_cad_dataset/rearrange/task_plans/$TASK/$SUBTASK/$SPLIT/$OBJ.json"
+    "eval_env.spawn_data_fp=$MS_ASSET_DIR/scene_datasets/replica_cad_dataset/rearrange/spawn_data/$TASK/$SUBTASK/$SPLIT/spawn_data.pt"
     "eval_env.frame_stack=1"
     "algo.epochs=$epochs"
     "algo.trajs_per_obj=$TRAJS_PER_OBJ"

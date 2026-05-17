@@ -69,6 +69,9 @@ class EnvConfig:
     spawn_data_fp: Optional[str] = None
 
     record_video: bool = True
+    # "all": keep current renderer output (third-person + sensors)
+    # "fetch_head_rgb": only save the fetch_head_rgb sensor frames
+    record_video_source: str = "all"
     debug_video: bool = False
     debug_video_gen: bool = False
     save_video_freq: Optional[int] = None
@@ -124,7 +127,7 @@ def make_env(
             stacking_keys=(
                 ["all_depth"]
                 if env_cfg.cat_pixels
-                else ["fetch_head_depth", "fetch_hand_depth"]
+                else ["fetch_head_depth", "fetch_hand_depth", "fetch_head_rgb", "fetch_hand_rgb"]
             ),
         )
     elif env_cfg.stack is not None:
@@ -158,6 +161,7 @@ def make_env(
                 avoid_overwriting_video=True,
                 video_fps=20,
                 info_on_video=env_cfg.info_on_video,
+                video_source=env_cfg.record_video_source,
             )
 
     env = FetchActionWrapper(

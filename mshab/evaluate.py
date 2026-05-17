@@ -12,19 +12,24 @@ from omegaconf import OmegaConf
 from tqdm import tqdm
 
 from gymnasium import spaces
-
-import numpy as np
 import torch
+import numpy as np
+from scipy.spatial.transform import Rotation as _R
 
 # ManiSkill specific imports
 import mani_skill.envs
 from mani_skill import ASSET_DIR
 from mani_skill.utils import common
+from mani_skill.utils.structs.pose import vectorize_pose
 
 from mshab.agents.bc import Agent as BCAgent
 from mshab.agents.dp import Agent as DPAgent
 from mshab.agents.ppo import Agent as PPOAgent
 from mshab.agents.sac import Agent as SACAgent
+from mshab.agents.debug import Agent as DebugAgent
+from mshab.agents.websocket_pi import Agent as WebSocketPiAgent
+from mshab.agents.websocket_pi_collect import Agent as WebSocketPiCollectAgent
+from mshab.agents.websocket.agent import Agent as WebSocketPolicyAgent
 from mshab.envs.make import EnvConfig, make_env
 from mshab.envs.planner import CloseSubtask, OpenSubtask, PickSubtask, PlaceSubtask
 from mshab.utils.array import recursive_slice, to_tensor
@@ -147,6 +152,82 @@ POLICY_TYPE_TASK_SUBTASK_TO_TARG_IDS = dict(
             close=["fridge", "kitchen_counter"],
         ),
     ),
+    websocket=dict(
+        tidy_house=dict(
+            pick=["all"],
+            place=["all"],
+            navigate=["all"],
+        ),
+        prepare_groceries=dict(
+            pick=["all"],
+            place=["all"],
+            navigate=["all"],
+        ),
+        set_table=dict(
+            pick=["all"],
+            place=["all"],
+            navigate=["all"],
+            open=["fridge", "kitchen_counter"],
+            close=["fridge", "kitchen_counter"],
+        ),
+    ),
+    debug=dict(
+        tidy_house=dict(
+            pick=["all"],
+            place=["all"],
+            navigate=["all"],
+        ),
+        prepare_groceries=dict(
+            pick=["all"],
+            place=["all"],
+            navigate=["all"],
+        ),
+        set_table=dict(
+            pick=["all"],
+            place=["all"],
+            navigate=["all"],
+            open=["fridge", "kitchen_counter"],
+            close=["fridge", "kitchen_counter"],
+        ),
+    ),
+    websocket_pi=dict(
+        tidy_house=dict(
+            pick=["all"],
+            place=["all"],
+            navigate=["all"],
+        ),
+        prepare_groceries=dict(
+            pick=["all"],
+            place=["all"],
+            navigate=["all"],
+        ),
+        set_table=dict(
+            pick=["all"],
+            place=["all"],
+            navigate=["all"],
+            open=["fridge", "kitchen_counter"],
+            close=["fridge", "kitchen_counter"],
+        ),
+    ),
+    websocket_pi_collect=dict(
+        tidy_house=dict(
+            pick=["all"],
+            place=["all"],
+            navigate=["all"],
+        ),
+        prepare_groceries=dict(
+            pick=["all"],
+            place=["all"],
+            navigate=["all"],
+        ),
+        set_table=dict(
+            pick=["all"],
+            place=["all"],
+            navigate=["all"],
+            open=["fridge", "kitchen_counter"],
+            close=["fridge", "kitchen_counter"],
+        ),
+    ),
 )
 
 
@@ -161,7 +242,29 @@ class EvalConfig:
     max_trajectories: int = 1000
     save_trajectory: bool = False
 
+    # Websocket agent config (used when policy_type == "websocket")
+    websocket_url: str = "127.0.0.1:29060"
+    websocket_prompt: str = ""
+
+    # OpenPI ``serve_policy.py`` WebSocket client (policy_type == "websocket_pi")
+    websocket_pi_url: str = "127.0.0.1:8001"
+    websocket_pi_prompt: str = ""
+    websocket_pi_action_buffer_size: int = 1
+    websocket_pi_save_inference_trace: bool = True
+    websocket_pi_inference_trace_path: str = ""
+    websocket_pi_collect_export_path: str = ""
+    websocket_pi_collect_rgb_key: str = "fetch_head_rgb"
+    websocket_pi_collect_depth_key: str = "fetch_head_depth"
+    websocket_pi_collect_include_depth_dataset: bool = True
+    websocket_pi_collect_action_noise_std: float = 0.0
+    websocket_pi_collect_action_noise_clip: float = -1.0
+    websocket_pi_collect_restart_every_trajectories: int = 0
+
+    # Debug agent config (used when policy_type == "debug")
+    debug_npy_path: str = "/data/user/zyang736/lingbot-va/actions.npy"
+
     policy_key: str = field(init=False)
+    ckpt_path: str = None
 
     def __post_init__(self):
         assert self.task in ["tidy_house", "prepare_groceries", "set_table"]
@@ -274,8 +377,152 @@ def eval(cfg: EvalConfig):
 
     # TODO (arth): make this oop, originally this was easier but with 4 algos it's getting messy
     dp_action_history = deque([])
+    websocket_agent = None
+    websocket_pi_agent = None
+    websocket_pi_collect_agent = None
+    debug_agent = None
+    websocket_pi_trace_records = []
+    websocket_pi_tcp_pose_history = []
+    websocket_pi_base_pose_history = []
+    websocket_pi_qpos_history = []
+    websocket_pi_done_history = []
+
+    def current_tcp_pose_np():
+        return vectorize_pose(uenv.agent.tcp_pose).detach().cpu().numpy().copy()
+
+    def current_base_pose_np():
+        # World-frame pose of the robot base link (SAPIEN convention: [x,y,z, qw,qx,qy,qz]).
+        # Used as the reference frame ("chunk frame 0") for trajectory alignment with training,
+        # mirroring `_integrate_base_velocities_mshab` whose `poses[0] = (0, 0, 0)` seeds the
+        # `MshabTcpBaseToWorldActions` "world" frame at the chunk-start base pose.
+        return vectorize_pose(uenv.agent.base_link.pose).detach().cpu().numpy().copy()
+
+    def current_qpos_np():
+        # Robot qpos at the current simulator step for each env; used to mark chunk frame-0 state.
+        return uenv.agent.robot.qpos[..., 3:].detach().cpu().numpy().copy()
+
+    def _world_tcp_seq_to_chunk_frame(tcp_world_seq: np.ndarray, base_world_0: np.ndarray) -> np.ndarray:
+        """Re-express world-frame TCP poses ``(T, 7)`` in the chunk's first-frame base frame.
+
+        Mirrors :func:`openpi.transforms._tcp_wrt_base_to_world_mshab` exactly (including its
+        scipy ``from_quat`` treatment of the SAPIEN ``wxyz`` quaternion as ``xyzw``), so the
+        result lives in the *same* convention as the model's ``pred_traj`` after the training
+        pipeline -- positions are in the base-at-chunk-start frame and quaternions are
+        comparable element-wise with ``pred_traj[:, 3:7]``.
+
+        Inputs are SAPIEN 7-D poses ``[x, y, z, qw, qx, qy, qz]`` in the simulation world frame;
+        only the base's z-rotation is used (Fetch's mobile base on a flat floor). The base z
+        is subtracted as well so the output matches what the dataset's
+        ``tcp_pose_wrt_base = vectorize_pose(base.inv() * tcp.pose)`` produces (and therefore
+        what training fits ``pred_traj`` to at chunk frame 0).
+        """
+        tcp_world_seq = np.asarray(tcp_world_seq, dtype=np.float64)
+        base_world_0 = np.asarray(base_world_0, dtype=np.float64).ravel()
+        if tcp_world_seq.size == 0:
+            return tcp_world_seq.astype(np.float32)
+        if tcp_world_seq.ndim == 1:
+            tcp_world_seq = tcp_world_seq.reshape(1, -1)
+
+        px, py, pz = float(base_world_0[0]), float(base_world_0[1]), float(base_world_0[2])
+        qw, qz = float(base_world_0[3]), float(base_world_0[6])
+        theta = 2.0 * np.arctan2(qz, qw)
+        c, s = np.cos(theta), np.sin(theta)
+        r_base_inv = np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        p_base = np.array([px, py, pz], dtype=np.float64)
+
+        out = np.empty_like(tcp_world_seq)
+        out[:, :3] = (tcp_world_seq[:, :3] - p_base) @ r_base_inv.T
+        rot_world = _R.from_quat(tcp_world_seq[:, 3:7])
+        rot_chunk = _R.from_euler("z", -theta) * rot_world
+        out[:, 3:7] = rot_chunk.as_quat()
+        if tcp_world_seq.shape[1] > 7:
+            out[:, 7:] = tcp_world_seq[:, 7:]
+        return out.astype(np.float32)
+
+    def attach_websocket_pi_records(env_idx, subtask_name, target_name):
+        if not cfg.websocket_pi_save_inference_trace or websocket_pi_agent is None:
+            return
+        records = websocket_pi_agent.pop_latest_inference_records()
+        if not records:
+            return
+        global_env_idxs = torch.where(env_idx)[0].detach().cpu().numpy()
+        for record in records:
+            local_index = int(record.pop("local_index"))
+            if local_index >= len(global_env_idxs):
+                continue
+            record.update(
+                step=int(step_num),
+                env_idx=int(global_env_idxs[local_index]),
+                subtask=subtask_name,
+                target=target_name,
+            )
+            websocket_pi_trace_records.append(record)
 
     def get_policy_act_fn(algo_cfg_path, algo_ckpt_path):
+        nonlocal websocket_agent, websocket_pi_agent, websocket_pi_collect_agent, debug_agent
+        if cfg.policy_key == "websocket":
+            if websocket_agent is None:
+                websocket_agent = WebSocketPolicyAgent(
+                    url=cfg.websocket_url,
+                    single_act_shape=act_space.shape,
+                    prompt=cfg.websocket_prompt or cfg.task,
+                )
+            policy_act_fn = lambda obs: websocket_agent(obs)
+            return policy_act_fn
+        if cfg.policy_key == "websocket_pi":
+            if websocket_pi_agent is None:
+                websocket_pi_agent = WebSocketPiAgent(
+                    url=cfg.websocket_pi_url,
+                    single_act_shape=act_space.shape,
+                    prompt=cfg.websocket_pi_prompt or cfg.task,
+                    action_buffer_size=cfg.websocket_pi_action_buffer_size,
+                    record_inference_trace=cfg.websocket_pi_save_inference_trace,
+                )
+            policy_act_fn = lambda obs: websocket_pi_agent(obs)
+            return policy_act_fn
+        if cfg.policy_key == "websocket_pi_collect":
+            if websocket_pi_collect_agent is None:
+                if cfg.websocket_pi_collect_action_noise_std <= 0:
+                    raise ValueError(
+                        "websocket_pi_collect_action_noise_std must be > 0 to increase data diversity."
+                    )
+                noise_clip = (
+                    None
+                    if cfg.websocket_pi_collect_action_noise_clip is None
+                    or cfg.websocket_pi_collect_action_noise_clip < 0
+                    else cfg.websocket_pi_collect_action_noise_clip
+                )
+                websocket_pi_collect_agent = WebSocketPiCollectAgent(
+                    url=cfg.websocket_pi_url,
+                    single_act_shape=act_space.shape,
+                    prompt=cfg.websocket_pi_prompt or cfg.task,
+                    action_buffer_size=cfg.websocket_pi_action_buffer_size,
+                    record_inference_trace=False,
+                    collect_rgb_key=cfg.websocket_pi_collect_rgb_key,
+                    collect_depth_key=cfg.websocket_pi_collect_depth_key,
+                    action_noise_std=cfg.websocket_pi_collect_action_noise_std,
+                    action_noise_clip=noise_clip,
+                )
+            policy_act_fn = lambda obs: websocket_pi_collect_agent(obs)
+            return policy_act_fn
+        if cfg.policy_key == "bc":
+            policy = BCAgent(eval_obs, act_space.shape)
+            policy.eval()
+            policy.load_state_dict(
+                torch.load(algo_ckpt_path, map_location=device)["agent"]
+            )
+            policy.to(device)
+            policy_act_fn = lambda obs: policy(obs)
+            print(f"Loaded BC policy from {algo_ckpt_path}")
+            return policy_act_fn
+        if str(algo_cfg_path) == "debug":
+            if debug_agent is None:
+                if not cfg.debug_npy_path:
+                    raise ValueError("debug_npy_path must be set when policy_type == 'debug'")
+                debug_agent = DebugAgent(npy_path=cfg.debug_npy_path)
+            policy_act_fn = lambda obs: debug_agent(obs)
+            return policy_act_fn
+
         algo_cfg = parse_cfg(default_cfg_path=algo_cfg_path).algo
         if algo_cfg.name == "ppo":
             policy = PPOAgent(eval_obs, act_space.shape)
@@ -331,14 +578,6 @@ def eval(cfg: EvalConfig):
                 compute_pi=False,
                 compute_log_pi=False,
             )[0]
-        elif algo_cfg.name == "bc":
-            policy = BCAgent(eval_obs, act_space.shape)
-            policy.eval()
-            policy.load_state_dict(
-                torch.load(algo_ckpt_path, map_location=device)["agent"]
-            )
-            policy.to(device)
-            policy_act_fn = lambda obs: policy(obs)
         elif algo_cfg.name == "diffusion_policy":
             assert cfg.eval_env.continuous_task
             assert cfg.eval_env.stack is not None and cfg.eval_env.frame_stack is None
@@ -381,23 +620,36 @@ def eval(cfg: EvalConfig):
     ][cfg.task].items():
         policies[subtask_name] = dict()
         for targ_name in subtask_targs:
-            cfg_path = (
-                mshab_ckpt_dir
-                / cfg.policy_key
-                / cfg.task
-                / subtask_name
-                / targ_name
-                / "config.yml"
-            )
-            ckpt_path = (
-                mshab_ckpt_dir
-                / cfg.policy_key
-                / cfg.task
-                / subtask_name
-                / targ_name
-                / "policy.pt"
-            )
-            policies[subtask_name][targ_name] = get_policy_act_fn(cfg_path, ckpt_path)
+            if cfg.policy_key == "websocket":
+                policies[subtask_name][targ_name] = get_policy_act_fn(None, None)
+            elif cfg.policy_key == "websocket_pi":
+                policies[subtask_name][targ_name] = get_policy_act_fn(None, None)
+            elif cfg.policy_key == "websocket_pi_collect":
+                policies[subtask_name][targ_name] = get_policy_act_fn(None, None)
+            elif cfg.policy_key == "debug":
+                policies[subtask_name][targ_name] = get_policy_act_fn("debug", None)
+            else:
+                cfg_path = (
+                    mshab_ckpt_dir
+                    / cfg.policy_key
+                    / cfg.task
+                    / subtask_name
+                    / targ_name
+                    / "config.yml"
+                )
+                ckpt_path = (
+                    mshab_ckpt_dir
+                    / cfg.policy_key
+                    / cfg.task
+                    / subtask_name
+                    / targ_name
+                    / "policy.pt"
+                )
+                if cfg.policy_key == "bc":
+                    ckpt_path = cfg.ckpt_path
+                policies[subtask_name][targ_name] = get_policy_act_fn(
+                    cfg_path, ckpt_path
+                )
 
     def act(obs):
         with torch.no_grad():
@@ -468,6 +720,12 @@ def eval(cfg: EvalConfig):
 
                 # query appropriate policy and place in action
                 def set_subtask_targ_policy_act(subtask_name, subtask_env_idx):
+                    def run_policy(policy_fn, env_idx, target_name):
+                        policy_action = policy_fn(recursive_slice(obs, env_idx))
+                        if cfg.policy_key == "websocket_pi":
+                            attach_websocket_pi_records(env_idx, subtask_name, target_name)
+                        return policy_action
+
                     if (
                         cfg.policy_type == "rl_per_obj"
                         or subtask_name
@@ -479,12 +737,16 @@ def eval(cfg: EvalConfig):
                         for tn, targ_env_idx in tn_env_idxs.items():
                             subtask_targ_env_idx = subtask_env_idx & targ_env_idx
                             if torch.any(subtask_targ_env_idx):
-                                action[subtask_targ_env_idx] = policies[subtask_name][
-                                    tn
-                                ](recursive_slice(obs, subtask_targ_env_idx))
+                                action[subtask_targ_env_idx] = run_policy(
+                                    policies[subtask_name][tn],
+                                    subtask_targ_env_idx,
+                                    tn,
+                                )
                     else:
-                        action[subtask_env_idx] = policies[subtask_name]["all"](
-                            recursive_slice(obs, subtask_env_idx)
+                        action[subtask_env_idx] = run_policy(
+                            policies[subtask_name]["all"],
+                            subtask_env_idx,
+                            "all",
                         )
 
                 if torch.any(pick_env_idx):
@@ -513,16 +775,38 @@ def eval(cfg: EvalConfig):
     eval_obs = to_tensor(
         eval_envs.reset(seed=cfg.seed)[0], device=device, dtype="float"
     )
+    if cfg.websocket_pi_save_inference_trace and cfg.policy_key == "websocket_pi":
+        websocket_pi_tcp_pose_history.append(current_tcp_pose_np())
+        websocket_pi_base_pose_history.append(current_base_pose_np())
+        websocket_pi_qpos_history.append(current_qpos_np())
+    if cfg.policy_key == "websocket" and websocket_agent is not None:
+        websocket_agent.reset(prompt=cfg.websocket_prompt or cfg.task)
+    if cfg.policy_key == "websocket_pi" and websocket_pi_agent is not None:
+        websocket_pi_agent.reset(prompt=cfg.websocket_pi_prompt or cfg.task)
+    if cfg.policy_key == "websocket_pi_collect" and websocket_pi_collect_agent is not None:
+        websocket_pi_collect_agent.reset(prompt=cfg.websocket_pi_prompt or cfg.task)
+    if cfg.policy_key == "debug" and debug_agent is not None:
+        debug_agent.reset()
     subtask_fail_counts = defaultdict(int)
     last_subtask_pointer = uenv.subtask_pointer.clone()
     pbar = tqdm(range(cfg.max_trajectories), total=cfg.max_trajectories)
     step_num = 0
+    collect_restart_every = (
+        int(cfg.websocket_pi_collect_restart_every_trajectories)
+        if cfg.policy_key == "websocket_pi_collect"
+        else 0
+    )
+    next_collect_restart = collect_restart_every if collect_restart_every > 0 else None
+    collect_restart_count = 0
 
-    def check_done():
+    def num_finished_trajectories() -> int:
         if cfg.save_trajectory:
             # NOTE (arth): eval_envs.env._env is bad, fix in wrappers instead (prob with get_attr func)
-            return eval_envs.env._env.reached_max_trajectories
-        return len(eval_envs.return_queue) >= cfg.max_trajectories
+            return int(eval_envs.env._env.num_saved_trajectories)
+        return int(len(eval_envs.return_queue))
+
+    def check_done():
+        return num_finished_trajectories() >= cfg.max_trajectories
 
     def update_pbar(step_num):
         if cfg.save_trajectory:
@@ -558,6 +842,13 @@ def eval(cfg: EvalConfig):
         timer.end("sample")
         eval_obs, _, term, trunc, _ = eval_envs.step(action)
         timer.end("sim_sample")
+        if cfg.websocket_pi_save_inference_trace and cfg.policy_key == "websocket_pi":
+            websocket_pi_done_history.append((term | trunc).detach().cpu().numpy().copy())
+            websocket_pi_tcp_pose_history.append(current_tcp_pose_np())
+            websocket_pi_base_pose_history.append(current_base_pose_np())
+            websocket_pi_qpos_history.append(current_qpos_np())
+        if cfg.policy_key == "websocket_pi_collect" and websocket_pi_collect_agent is not None:
+            websocket_pi_collect_agent.mark_episode_done(term | trunc)
         eval_obs = to_tensor(
             eval_obs,
             device=device,
@@ -568,7 +859,122 @@ def eval(cfg: EvalConfig):
         if cfg.policy_key == "dp":
             if torch.any(term | trunc):
                 dp_action_history.clear()
+        if cfg.policy_key == "websocket" and websocket_agent is not None:
+            if torch.any(term | trunc):
+                websocket_agent.reset(prompt=cfg.websocket_prompt or cfg.task)
+        if cfg.policy_key == "websocket_pi" and websocket_pi_agent is not None:
+            if torch.any(term | trunc):
+                websocket_pi_agent.reset(prompt=cfg.websocket_pi_prompt or cfg.task)
+        if cfg.policy_key == "debug" and debug_agent is not None:
+            if torch.any(term | trunc):
+                debug_agent.reset()
+        if (
+            cfg.policy_key == "websocket_pi_collect"
+            and websocket_pi_collect_agent is not None
+            and next_collect_restart is not None
+        ):
+            completed = num_finished_trajectories()
+            if completed >= next_collect_restart and completed < cfg.max_trajectories:
+                collect_restart_count += 1
+                print(
+                    f"[websocket_pi_collect] restart #{collect_restart_count}: "
+                    f"completed {completed}/{cfg.max_trajectories} trajectories"
+                )
+                eval_obs = to_tensor(
+                    eval_envs.reset(
+                        seed=cfg.seed + collect_restart_count,
+                        options=dict(reconfigure=True),
+                    )[0],
+                    device=device,
+                    dtype="float",
+                )
+                websocket_pi_collect_agent.reset(prompt=cfg.websocket_pi_prompt or cfg.task)
+                last_subtask_pointer = uenv.subtask_pointer.clone()
+                next_collect_restart += collect_restart_every
         step_num += 1
+
+    if cfg.websocket_pi_save_inference_trace and cfg.policy_key == "websocket_pi":
+        tcp_pose_history = (
+            np.stack(websocket_pi_tcp_pose_history, axis=0)
+            if websocket_pi_tcp_pose_history
+            else np.empty((0, eval_envs.num_envs, 7), dtype=np.float32)
+        )
+        base_pose_history = (
+            np.stack(websocket_pi_base_pose_history, axis=0)
+            if websocket_pi_base_pose_history
+            else np.empty((0, eval_envs.num_envs, 7), dtype=np.float32)
+        )
+        qpos_history = (
+            np.stack(websocket_pi_qpos_history, axis=0)
+            if websocket_pi_qpos_history
+            else np.empty((0, eval_envs.num_envs, 0), dtype=np.float32)
+        )
+        done_history = (
+            np.stack(websocket_pi_done_history, axis=0)
+            if websocket_pi_done_history
+            else np.empty((0, eval_envs.num_envs), dtype=bool)
+        )
+        for record in websocket_pi_trace_records:
+            env_idx = record["env_idx"]
+            # NOTE (alignment with training): training's `MshabTcpBaseToWorldActions` produces a
+            # trajectory whose origin is the **base pose at chunk frame 0** (i.e. at the step when
+            # inference was triggered = `record["step"]`). We keep the existing
+            # ``start = record["step"] + 1`` slicing (first actual entry = TCP after action 0), but
+            # express every TCP in that same chunk-start base frame so it can be compared
+            # element-wise against ``pred_traj``.
+            start = record["step"] + 1
+            pred_traj = record.get("pred_traj")
+            horizon = len(pred_traj) if pred_traj is not None else len(record["pred_actions"])
+            end = min(start + horizon, len(tcp_pose_history))
+            transition_stop = min(record["step"] + horizon, len(done_history))
+            for transition_step in range(record["step"], transition_stop):
+                if done_history[transition_step, env_idx]:
+                    end = min(end, transition_step + 2)
+                    break
+            actual_world = tcp_pose_history[start:end, env_idx].copy()
+            base_step = min(record["step"], max(len(base_pose_history) - 1, 0))
+            if len(base_pose_history) > 0 and actual_world.size > 0:
+                base_world_0 = base_pose_history[base_step, env_idx]
+                record["actual_traj"] = _world_tcp_seq_to_chunk_frame(actual_world, base_world_0)
+                record["chunk_base_pose_world"] = np.asarray(base_world_0, dtype=np.float32).copy()
+            else:
+                record["actual_traj"] = actual_world.astype(np.float32)
+            if len(qpos_history) > 0:
+                record["chunk_qpos"] = np.asarray(qpos_history[base_step, env_idx], dtype=np.float32).copy()
+            # Keep the raw simulation-world trajectory as well, so downstream tools can re-derive
+            # alignment against any other reference frame without re-running the eval.
+            record["actual_traj_world"] = actual_world.astype(np.float32)
+
+        trace_path = (
+            Path(cfg.websocket_pi_inference_trace_path)
+            if cfg.websocket_pi_inference_trace_path
+            else logger.exp_path / "websocket_pi_inference_trace.pt"
+        )
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "records": websocket_pi_trace_records,
+                "tcp_pose_history": tcp_pose_history,
+                "base_pose_history": base_pose_history,
+                "qpos_history": qpos_history,
+                "done_history": done_history,
+                "action_buffer_size": cfg.websocket_pi_action_buffer_size,
+            },
+            trace_path,
+        )
+        print(f"Saved websocket_pi inference trace to {trace_path}")
+
+    if cfg.policy_key == "websocket_pi_collect" and websocket_pi_collect_agent is not None:
+        collect_path = (
+            Path(cfg.websocket_pi_collect_export_path)
+            if cfg.websocket_pi_collect_export_path
+            else logger.exp_path / "websocket_pi_collect_data.h5"
+        )
+        websocket_pi_collect_agent.export_hdf5(
+            collect_path,
+            include_depth_dataset=cfg.websocket_pi_collect_include_depth_dataset,
+        )
+        print(f"Saved websocket_pi_collect data to {collect_path}")
 
     # -------------------------------------------------------------------------------------------------
     # PRINT/SAVE RESULTS
